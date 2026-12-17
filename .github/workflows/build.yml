@@ -503,7 +503,7 @@ jobs:
             nokey: 'Ключ устройства не читается. Удалите устройство и добавьте заново.',
             btoff: 'Bluetooth выключен.',
             noaddr: 'Не знаю адрес устройства. Добавьте его заново.',
-            offline: DESK ? 'Телефон не отвечает. На телефоне в BlueDrop включено «Принимать при погасшем экране»? Bluetooth включён?' : 'ПК не отвечает. На ПК запущен BlueDrop? Bluetooth включён? Телефон сопряжён с ПК в настройках Bluetooth?',
+            offline: DESK ? 'Телефон не отвечает. На телефоне в BlueDrop включено «Принимать при погасшем экране»? Bluetooth включён?' : 'ПК не отвечает. Проверьте: на ПК открыт BlueDrop и слева «Готов принимать»; адрес выбранного ПК здесь совпадает с «Адрес Bluetooth этого ПК» в BlueDrop на ПК. Если не совпадает — удалите старое сопряжение в настройках Bluetooth телефона и сопрягите ПК заново.',
             nopair: 'На ПК не открыт код. Нажмите на ПК «Добавить телефон» и введите новый код.',
             badcode: 'Неверный код.',
             locked: 'Этот код больше не действует (5 ошибок). Нажмите на ПК «Новый код».',
@@ -699,7 +699,9 @@ jobs:
             }
             h += pairCard();
             h += '<section class="card"><div class="row"><span class="dot ' + (S.listening ? 'on' : 'off') + '" aria-hidden="true"></span><div class="grow"><div class="title" style="font-size:16px">' + (S.listening ? 'Готов принимать' : 'Bluetooth недоступен') + '</div>' +
-              '<div class="sub">Файлы с телефона: ' + esc(S.folder || 'Загрузки\\BlueDrop') + '</div></div></div>' +
+              '<div class="sub">Файлы с телефона: ' + esc(S.folder || 'Загрузки\\BlueDrop') + '</div>' +
+              (S.adapter ? '<div class="sub">Адрес Bluetooth этого ПК: <b class="mono">' + esc(S.adapter) + '</b>' + (S.channel ? ' · канал ' + S.channel : '') + '</div><div class="small">На телефоне выбирайте ПК с этим же адресом.</div>' : '') +
+              (!S.listening && S.btError ? '<div class="small">Причина: ' + esc(S.btError) + '</div>' : '') + '</div></div>' +
               '<button class="btn sec" style="margin-top:10px" onclick="call(\'openFolder\')">' + I.folder + ' Открыть папку</button>' +
               '<button class="btn ghost" onclick="go(\'set\')">Защита и настройки</button></section>';
             h += '</div><div class="col">';
@@ -1353,8 +1355,11 @@ jobs:
                   if (addr == null || !BluetoothAdapter.checkBluetoothAddress(addr)) throw new Proto.ProtoException("noaddr");
                   BluetoothDevice d = ad.getRemoteDevice(addr);
                   IOException last = null;
-                  for (int attempt = 0; attempt < 2; attempt++) {
-                      BluetoothSocket s = d.createRfcommSocketToServiceRecord(Proto.SERVICE);
+                  // 1-2: secure (needs the usual pairing), 3: insecure (some PC adapters refuse an extra auth request).
+                  // Our own pair key protects the data either way.
+                  for (int attempt = 0; attempt < 3; attempt++) {
+                      BluetoothSocket s = attempt < 2 ? d.createRfcommSocketToServiceRecord(Proto.SERVICE)
+                              : d.createInsecureRfcommSocketToServiceRecord(Proto.SERVICE);
                       active = s;
                       try {
                           s.connect();
@@ -3380,6 +3385,8 @@ jobs:
 
           public sealed class BtTransport : ITransport
           {
+              public string Local { get; private set; } = "";
+              public int Channel { get; private set; }
               IntPtr srv = IntPtr.Zero;
               IntPtr sdpSockaddr = IntPtr.Zero, sdpCsAddr = IntPtr.Zero, sdpGuid = IntPtr.Zero, sdpName = IntPtr.Zero;
               static bool started;
@@ -3399,13 +3406,14 @@ jobs:
                   Start();
                   var s = Win.socket(Win.AF_BTH, Win.SOCK_STREAM, Win.BTHPROTO_RFCOMM);
                   if (s == Win.INVALID) throw new IOException("nobt");
-                  int on = 1;
-                  Win.setsockopt(s, Win.SOL_RFCOMM, Win.SO_BTH_AUTHENTICATE, ref on, 4); // only paired devices
                   var a = new Win.SOCKADDR_BTH { addressFamily = Win.AF_BTH, btAddr = 0, serviceClassId = Guid.Empty, port = Win.BT_PORT_ANY };
                   int len = Marshal.SizeOf<Win.SOCKADDR_BTH>();
-                  if (Win.bind(s, ref a, len) != 0 || Win.listen(s, 4) != 0) { Win.closesocket(s); throw new IOException("nobt"); }
-                  Win.getsockname(s, ref a, ref len);
-                  Register(a);
+                  if (Win.bind(s, ref a, len) != 0) { Win.closesocket(s); throw new IOException("nobt bind " + Win.WSAGetLastError()); }
+                  if (Win.getsockname(s, ref a, ref len) != 0) { Win.closesocket(s); throw new IOException("nobt name " + Win.WSAGetLastError()); }
+                  Local = a.btAddr == 0 ? "" : Format(a.btAddr);
+                  Channel = (int)a.port;
+                  try { Register(a); } catch { Win.closesocket(s); Unregister(); throw; }
+                  if (Win.listen(s, 4) != 0) { Win.closesocket(s); Unregister(); throw new IOException("nobt listen " + Win.WSAGetLastError()); }
                   srv = s;
               }
 
@@ -3521,6 +3529,7 @@ jobs:
               static readonly object outLock = new();
               static StreamWriter stdout = null!;
               static volatile bool listening, hasBt = true;
+              static volatile string btError = "";
               static volatile JsonObject? busy;
               static volatile bool cancel;
               static volatile Stream? active;
@@ -3619,7 +3628,8 @@ jobs:
                       ["state"] = new JsonObject
                       {
                           ["hasBt"] = hasBt, ["listening"] = listening, ["devices"] = devs, ["target"] = store.Target,
-                          ["recent"] = rec, ["pair"] = pw.Json(), ["busy"] = busy?.DeepClone(), ["folder"] = downloads, ["myId"] = store.MyId
+                          ["recent"] = rec, ["pair"] = pw.Json(), ["btError"] = btError,
+                          ["adapter"] = (bt as BtTransport)?.Local ?? "", ["channel"] = (bt as BtTransport)?.Channel ?? 0, ["busy"] = busy?.DeepClone(), ["folder"] = downloads, ["myId"] = store.MyId
                       }
                   });
               }
@@ -3648,6 +3658,7 @@ jobs:
                       {
                           bt.Listen();
                           hasBt = true;
+                          btError = "";
                           listening = true;
                           Emit("state");
                           while (true)
@@ -3657,8 +3668,9 @@ jobs:
                               lock (jobLock) Handle(s, addr);
                           }
                       }
-                      catch (Exception)
+                      catch (Exception ex)
                       {
+                          btError = ex.Message;
                           bool was = listening;
                           listening = false;
                           hasBt = false;
@@ -5845,7 +5857,7 @@ jobs:
             nokey: 'Ключ устройства не читается. Удалите устройство и добавьте заново.',
             btoff: 'Bluetooth выключен.',
             noaddr: 'Не знаю адрес устройства. Добавьте его заново.',
-            offline: DESK ? 'Телефон не отвечает. На телефоне в BlueDrop включено «Принимать при погасшем экране»? Bluetooth включён?' : 'ПК не отвечает. На ПК запущен BlueDrop? Bluetooth включён? Телефон сопряжён с ПК в настройках Bluetooth?',
+            offline: DESK ? 'Телефон не отвечает. На телефоне в BlueDrop включено «Принимать при погасшем экране»? Bluetooth включён?' : 'ПК не отвечает. Проверьте: на ПК открыт BlueDrop и слева «Готов принимать»; адрес выбранного ПК здесь совпадает с «Адрес Bluetooth этого ПК» в BlueDrop на ПК. Если не совпадает — удалите старое сопряжение в настройках Bluetooth телефона и сопрягите ПК заново.',
             nopair: 'На ПК не открыт код. Нажмите на ПК «Добавить телефон» и введите новый код.',
             badcode: 'Неверный код.',
             locked: 'Этот код больше не действует (5 ошибок). Нажмите на ПК «Новый код».',
@@ -6041,7 +6053,9 @@ jobs:
             }
             h += pairCard();
             h += '<section class="card"><div class="row"><span class="dot ' + (S.listening ? 'on' : 'off') + '" aria-hidden="true"></span><div class="grow"><div class="title" style="font-size:16px">' + (S.listening ? 'Готов принимать' : 'Bluetooth недоступен') + '</div>' +
-              '<div class="sub">Файлы с телефона: ' + esc(S.folder || 'Загрузки\\BlueDrop') + '</div></div></div>' +
+              '<div class="sub">Файлы с телефона: ' + esc(S.folder || 'Загрузки\\BlueDrop') + '</div>' +
+              (S.adapter ? '<div class="sub">Адрес Bluetooth этого ПК: <b class="mono">' + esc(S.adapter) + '</b>' + (S.channel ? ' · канал ' + S.channel : '') + '</div><div class="small">На телефоне выбирайте ПК с этим же адресом.</div>' : '') +
+              (!S.listening && S.btError ? '<div class="small">Причина: ' + esc(S.btError) + '</div>' : '') + '</div></div>' +
               '<button class="btn sec" style="margin-top:10px" onclick="call(\'openFolder\')">' + I.folder + ' Открыть папку</button>' +
               '<button class="btn ghost" onclick="go(\'set\')">Защита и настройки</button></section>';
             h += '</div><div class="col">';
